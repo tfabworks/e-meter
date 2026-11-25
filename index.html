@@ -95,6 +95,7 @@
       url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath fill='none' stroke='%23ff8c1a' stroke-width='2.6' stroke-linecap='round' stroke-linejoin='round' d='M3 8.5l3.5 3.5L13 4.5'/%3E%3C/svg%3E");
   }
   .sep-before { margin-left: 10px; }
+  .toggle:disabled { opacity: .45; cursor: not-allowed; }
 
   /* 各ボタンの選択中カラー（アナログメーターの色に対応）*/
   .toggle[data-q="A"].active { background:#1492c8; border-color:#1492c8; }
@@ -217,6 +218,7 @@
     <button class="toggle" data-q="A">電流</button>
     <button class="toggle" data-q="V">電圧</button>
     <button class="toggle" data-q="W">電力</button>
+    <button class="toggle sep-before" id="maToggle" title="電流を mA（ミリアンペア。1000mA＝1A）で表示します。発光ダイオードなどの小さい電流を見るときに。記録中は切り替えられません">mA表示</button>
     <button class="toggle sep-before" id="metersToggle">メーター</button>
     <button class="toggle" id="graphToggle">グラフ</button>
     <button class="toggle" id="overlayToggle" title="選択中の量を1枚のグラフに重ねて表示">重ねて表示</button>
@@ -248,8 +250,8 @@
     <div class="gauge-card" id="meter-A">
       <div class="title">電流</div>
       <svg id="gaugeA" viewBox="0 0 240 160" aria-label="電流メーター"></svg>
-      <div class="digital"><span class="num" id="valA">0.00</span><span class="unit">A</span></div>
-      <div class="minmax">最小 <span id="minA">0.00</span> / 最大 <span id="maxA">0.00</span> A</div>
+      <div class="digital"><span class="num" id="valA">0.00</span><span class="unit" id="unitA">A</span></div>
+      <div class="minmax">最小 <span id="minA">0.00</span> / 最大 <span id="maxA">0.00</span> <span id="minmaxUnitA">A</span></div>
     </div>
     <div class="gauge-card" id="meter-V">
       <div class="title">電圧</div>
@@ -275,7 +277,7 @@
     </div>
     <div class="chart" id="chart-A">
       <div class="chart-header">
-        <span class="chart-title" style="color:#1492c8">電流 [A]</span>
+        <span class="chart-title" id="chartTitleA" style="color:#1492c8">電流 [A]</span>
         <span class="chart-range" id="rangeA">今: 0.00 A</span>
       </div>
       <canvas id="chartA"></canvas>
@@ -327,6 +329,31 @@
   };
   const KEYS = ['A', 'V', 'W'];
   const READOUT_DECIMALS = 2;   // メーター下の数値・最小/最大の表示桁数（小数点第2位まで）
+  for (const q of KEYS) QUANTITIES[q].readout = READOUT_DECIMALS;
+
+  // ===== 電流の単位（A / mA）=====
+  // 発光ダイオードなどの小さい電流（数mA）は、A の小数第2位では 0.00〜0.01 になって読めないため、mA でも表示できる。
+  // 読み取りの細かさは約 2mA（analogレベル 0.1 刻み × 0.02A）なので、mA は整数で表示する。
+  // 電流の値（メーター・グラフ・最小/最大・記録）は表示中の単位で持ち、切り替えたときにまとめて換算する。
+  // 電力（W）の計算は常に A で行う。初期状態は ?u=ma で mA。「mA表示」ボタンで切り替え（記録中・一時停止中は不可）。
+  const CURRENT_UNITS = {
+    A:  { unit:'A',  max:A_MAX,        decimals:3, majorStep:0.5, chartMinSpan:0.05, readout:READOUT_DECIMALS },
+    mA: { unit:'mA', max:A_MAX * 1000, decimals:0, majorStep:500, chartMinSpan:10,   readout:0 },
+  };
+  let currentInMa = (new URLSearchParams(location.search).get('u') || '').trim().toLowerCase() === 'ma';
+  Object.assign(QUANTITIES.A, currentInMa ? CURRENT_UNITS.mA : CURRENT_UNITS.A);
+  function renderCurrentUnitLabels() {
+    const u = QUANTITIES.A.unit;
+    document.getElementById('unitA').textContent = u;
+    document.getElementById('minmaxUnitA').textContent = u;
+    document.getElementById('chartTitleA').textContent = '電流 [' + u + ']';
+  }
+  renderCurrentUnitLabels();
+  if (currentInMa) {
+    const z = (0).toFixed(0);
+    for (const id of ['valA', 'minA', 'maxA']) document.getElementById(id).textContent = z;
+    document.getElementById('rangeA').textContent = '今: ' + z + ' mA';
+  }
 
   // ===== SVGアナログゲージ =====
   const SVG_NS = 'http://www.w3.org/2000/svg';
@@ -488,7 +515,7 @@
 
   // ===== ローリングチャート（参考サイト https://699.jp/wattmeter/ と同じ）=====
   class RollingChart {
-    constructor(canvasId, rangeId, color, decimals, minSpan, unit) {
+    constructor(canvasId, rangeId, color, decimals, minSpan, unit, readout = READOUT_DECIMALS) {
       this.canvas = document.getElementById(canvasId);
       this.ctx = this.canvas.getContext('2d');
       this.rangeEl = document.getElementById(rangeId);
@@ -496,6 +523,7 @@
       this.decimals = decimals;
       this.minSpan = minSpan;
       this.unit = unit;
+      this.readout = readout;
       this.data = [];
       this.resize();
       window.addEventListener('resize', () => this.resize());
@@ -553,7 +581,7 @@
 
       // 右上には現在値（最新の測定値）を表示
       const last = this.data.length ? this.data[this.data.length - 1] : 0;
-      this.rangeEl.textContent = '今: ' + last.toFixed(READOUT_DECIMALS) + ' ' + this.unit;
+      this.rangeEl.textContent = '今: ' + last.toFixed(this.readout) + ' ' + this.unit;
 
       // --- 横軸（時間）: 計測が進むと左へ広がり、最大幅（間隔×点数）でスクロール ---
       drawTimeAxis(ctx, n, { plotLeft, plotRight, plotTop, plotBottom, plotW });
@@ -649,7 +677,7 @@
         }
         const last = data.length ? data[data.length - 1] : 0;
         legend.push('<span style="color:' + QUANTITIES[q].color + '">●' + QUANTITIES[q].label +
-          ' ' + last.toFixed(READOUT_DECIMALS) + QUANTITIES[q].unit + '</span>');
+          ' ' + last.toFixed(QUANTITIES[q].readout) + QUANTITIES[q].unit + '</span>');
       }
       this.legendEl.innerHTML = legend.join('&#12288;');
     }
@@ -662,9 +690,9 @@
     W: createGauge('gaugeW', QUANTITIES.W),
   };
   const charts = {
-    A: new RollingChart('chartA', 'rangeA', QUANTITIES.A.color, QUANTITIES.A.decimals, QUANTITIES.A.chartMinSpan, QUANTITIES.A.unit),
-    V: new RollingChart('chartV', 'rangeV', QUANTITIES.V.color, QUANTITIES.V.decimals, QUANTITIES.V.chartMinSpan, QUANTITIES.V.unit),
-    W: new RollingChart('chartW', 'rangeW', QUANTITIES.W.color, QUANTITIES.W.decimals, QUANTITIES.W.chartMinSpan, QUANTITIES.W.unit),
+    A: new RollingChart('chartA', 'rangeA', QUANTITIES.A.color, QUANTITIES.A.decimals, QUANTITIES.A.chartMinSpan, QUANTITIES.A.unit, QUANTITIES.A.readout),
+    V: new RollingChart('chartV', 'rangeV', QUANTITIES.V.color, QUANTITIES.V.decimals, QUANTITIES.V.chartMinSpan, QUANTITIES.V.unit, QUANTITIES.V.readout),
+    W: new RollingChart('chartW', 'rangeW', QUANTITIES.W.color, QUANTITIES.W.decimals, QUANTITIES.W.chartMinSpan, QUANTITIES.W.unit, QUANTITIES.W.readout),
   };
 
   // ===== DOM参照 =====
@@ -674,6 +702,7 @@
   const metersToggle = document.getElementById('metersToggle');
   const graphToggle = document.getElementById('graphToggle');
   const overlayToggle = document.getElementById('overlayToggle');
+  const maToggle = document.getElementById('maToggle');
   const gaugesWrap = document.querySelector('.gauges');
   const valEl = { A:document.getElementById('valA'), V:document.getElementById('valV'), W:document.getElementById('valW') };
   const minEl = { A:document.getElementById('minA'), V:document.getElementById('minV'), W:document.getElementById('minW') };
@@ -707,6 +736,7 @@
     metersToggle.classList.toggle('active', viewMeters);
     graphToggle.classList.toggle('active', viewGraphs);
     overlayToggle.classList.toggle('active', overlay);
+    maToggle.classList.toggle('active', currentInMa);
     refreshRecordBtn();   // 表示項目0件なら記録ボタンを無効化
   }
 
@@ -722,6 +752,39 @@
   metersToggle.addEventListener('click', () => { viewMeters = !viewMeters; applyVisibility(); });
   graphToggle.addEventListener('click', () => { viewGraphs = !viewGraphs; applyVisibility(); });
   overlayToggle.addEventListener('click', () => { overlay = !overlay; applyVisibility(); });
+  maToggle.addEventListener('click', () => setCurrentUnit(!currentInMa));
+
+  // 電流の単位を切り替え、たまっている値（最新値・最小/最大・グラフ・停止中の記録）をまとめて換算する
+  function setCurrentUnit(toMa) {
+    if (toMa === currentInMa || recording || paused) return;
+    const f = toMa ? 1000 : 0.001;
+    currentInMa = toMa;
+    Object.assign(QUANTITIES.A, toMa ? CURRENT_UNITS.mA : CURRENT_UNITS.A);
+    const cfg = QUANTITIES.A;
+
+    latest.A *= f;
+    stats.A.min *= f;   // ±Infinity（未計測）はそのまま
+    stats.A.max *= f;
+    for (const row of recordRows) if ('A' in row.vals) row.vals.A *= f;
+
+    const ch = charts.A;
+    ch.data = ch.data.map(v => v * f);
+    Object.assign(ch, { unit:cfg.unit, decimals:cfg.decimals, minSpan:cfg.chartMinSpan, readout:cfg.readout });
+
+    const svg = document.getElementById('gaugeA');   // 目盛りが変わるのでメーターを作り直す
+    while (svg.firstChild) svg.removeChild(svg.firstChild);
+    gauges.A = createGauge('gaugeA', cfg);
+    gauges.A.setValue(latest.A);
+
+    renderCurrentUnitLabels();
+    const fmt = v => (isFinite(v) ? v : 0).toFixed(cfg.readout);
+    valEl.A.textContent = fmt(latest.A);
+    minEl.A.textContent = fmt(stats.A.min);
+    maxEl.A.textContent = fmt(stats.A.max);
+    ch.rangeEl.textContent = '今: ' + fmt(ch.data.length ? ch.data[ch.data.length - 1] : 0) + ' ' + cfg.unit;
+    redrawVisibleCharts();
+    maToggle.classList.toggle('active', currentInMa);
+  }
 
   // ===== 最小/最大トラッキング =====
   let stats;
@@ -729,8 +792,8 @@
     stats = {};
     for (const q of KEYS) {
       stats[q] = { min: Infinity, max: -Infinity };
-      minEl[q].textContent = (0).toFixed(READOUT_DECIMALS);
-      maxEl[q].textContent = (0).toFixed(READOUT_DECIMALS);
+      minEl[q].textContent = (0).toFixed(QUANTITIES[q].readout);
+      maxEl[q].textContent = (0).toFixed(QUANTITIES[q].readout);
     }
   }
   resetStats();
@@ -822,6 +885,7 @@
     recordBtn.textContent = '記録停止';
     recordBtn.classList.add('recording');
     intervalSelect.disabled = true;
+    maToggle.disabled = true;
     downloadBtn.disabled = true;
     clearBtn.disabled = true;
 
@@ -840,6 +904,7 @@
     recordBtn.textContent = '記録開始';
     recordBtn.classList.remove('recording');
     intervalSelect.disabled = paused;   // 一時停止中なら間隔変更は引き続き不可
+    maToggle.disabled = paused;
     downloadBtn.disabled = recordRows.length === 0;
     clearBtn.disabled = recordRows.length === 0;
     recInfo.textContent = '記録停止 ' + recordRows.length + '件 / 最大 ' + MAX_LABEL;
@@ -863,7 +928,7 @@
     const header = ['timestamp', ...recordCols.map(q => QUANTITIES[q].label + '[' + QUANTITIES[q].unit + ']')];
     const lines = [header.join(',')];
     for (const row of recordRows) {
-      const cells = [row.ts, ...recordCols.map(q => row.vals[q].toFixed(READOUT_DECIMALS))];
+      const cells = [row.ts, ...recordCols.map(q => row.vals[q].toFixed(QUANTITIES[q].readout))];
       lines.push(cells.join(','));
     }
     const csv = '﻿' + lines.join('\r\n');   // BOM付き（Excelで日本語ヘッダーが文字化けしないように）
@@ -885,6 +950,7 @@
     pauseBtn.textContent = paused ? '画面を動かす' : '画面を止める';
     pauseBtn.classList.toggle('paused', paused);
     intervalSelect.disabled = paused || recording;   // 一時停止中は間隔変更不可（グラフ消失防止）
+    maToggle.disabled = paused || recording;         // 単位の切り替えも同じ
     if (!paused) {
       // 再開: 一時停止中に溜まったデータを反映して描き直す
       redrawVisibleCharts();
@@ -897,16 +963,16 @@
   function renderReadouts(values) {
     for (const q of KEYS) {
       const v = values[q];
-      valEl[q].textContent = v.toFixed(READOUT_DECIMALS);
+      valEl[q].textContent = v.toFixed(QUANTITIES[q].readout);
       gauges[q].setValue(v);
-      minEl[q].textContent = stats[q].min.toFixed(READOUT_DECIMALS);
-      maxEl[q].textContent = stats[q].max.toFixed(READOUT_DECIMALS);
+      minEl[q].textContent = stats[q].min.toFixed(QUANTITIES[q].readout);
+      maxEl[q].textContent = stats[q].max.toFixed(QUANTITIES[q].readout);
     }
   }
 
   // ===== 計測値を画面に反映（実機/将来の他データ源 共通の入口）=====
   function updateMeasurement(voltage, current) {
-    const values = { A: current, V: voltage, W: voltage * current };
+    const values = { A: currentInMa ? current * 1000 : current, V: voltage, W: voltage * current };
     latest = values;   // 記録用に最新値を保持（記録は一時停止中も継続）
     lastMeasureAt = Date.now();
 
@@ -1047,6 +1113,7 @@
   // t: 表示（各文字＝チェックON）a=電流, v=電圧, w=電力, m=メーター, g=グラフ, o=重ねて表示。
   //    例) ?t=avwmg=全部 / ?t=am=電流メーターのみ / ?t=avwg=グラフのみ / ?t=avwgo=グラフを重ねて表示
   //    空文字（?t=）や空白のみの場合は既定（全部ON＝avwmg）として扱う。
+  // u: 電流の単位の初期状態。?u=ma で mA 表示（メーター・グラフ・CSV とも。既定は A）。読み込み時に上で反映済み。「mA表示」ボタンでも切り替えられる。
   // i: 間隔（記録・グラフ共通）。例) ?i=10s, ?i=5m, ?i=0.5s（数値は秒）。選択肢に一致する値のみ採用。
   const params = new URLSearchParams(location.search);
 
